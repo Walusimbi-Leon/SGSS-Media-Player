@@ -1,0 +1,174 @@
+name: Build SGSS Media Player EXE and Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_date:
+        description: "Release date (defaults to YYYY.M.D UTC)"
+        required: false
+        default: ""
+      repo_display_name:
+        description: "Optional release display prefix"
+        required: false
+        default: "SGSS-Media-Player"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      APP_PROJ_PATH: Screenbox
+      PLATFORM: x64
+      CONFIGURATION: Release
+      PUBLISHER_CN: "CN=07415919-46CD-4E2F-A27F-7D8627B78343"
+      CERT_PASSWORD: "SGSSBuildTempPassword!2026"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $dateStr = "${{ github.event.inputs.release_date }}"
+          if ([string]::IsNullOrWhiteSpace($dateStr)) {
+            $dateStr = (Get-Date).ToUniversalTime().ToString("yyyy.M.d")
+          }
+          $repoName = "${{ github.repository }}".Split("/")[-1]
+          $now = (Get-Date).ToUniversalTime()
+          $appVer = "1.$($now.ToString('yyMM')).$($now.Day).0"
+          "release_date=$dateStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "repo_name=$repoName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "app_version=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_name=Version-$dateStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_title=$repoName Version-$dateStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "11.0.x"
+          skip-lts-prepass: true
+
+      - name: Setup MSBuild.exe
+        uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Update project version
+        shell: pwsh
+        run: |
+          ./scripts/Update-ProjectVersion.ps1 -Version "${{ steps.meta.outputs.app_version }}"
+          ./scripts/Set-Secrets.ps1 -SentryDsn ""
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build SGSS Media Player MSIX (x64)
+        shell: pwsh
+        run: |
+          msbuild "$env:APP_PROJ_PATH/Screenbox.csproj" `
+            -restore `
+            -v:minimal `
+            -p:RestoreConfigFile=nuget.config `
+            -p:ContinuousIntegrationBuild=true `
+            -p:Configuration=$env:CONFIGURATION `
+            -p:Platform=$env:PLATFORM `
+            -p:UapAppxPackageBuildMode=SideloadOnly `
+            -p:AppxPackageSigningEnabled=false `
+            -p:GeneratePackageOnBuild=false
+
+      - name: Sign MSIX with self-signed certificate
+        shell: pwsh
+        run: |
+          $pkgDir = Get-ChildItem -Path "$env:APP_PROJ_PATH/AppPackages" -Directory -Filter "*_Test" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $pkgDir) { throw "No AppPackages *_Test folder found!" }
+          Write-Host "Package directory: $($pkgDir.FullName)"
+
+          $msix = Get-ChildItem -Path $pkgDir.FullName -File -Filter "*.msix" | Select-Object -First 1
+          if (-not $msix) { throw "No .msix file found in $($pkgDir.FullName)" }
+
+          $cert = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject $env:PUBLISHER_CN `
+            -KeyUsage DigitalSignature `
+            -FriendlyName "SGSS Media Player Code Signing" `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+            -NotAfter (Get-Date).AddYears(28)
+
+          $stageDir = "installer/stage"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "sgss_signing.pfx"
+          $cerPath = Join-Path $stageDir "SGSS-Media-Player.cer"
+          $securePwd = ConvertTo-SecureString -String $env:CERT_PASSWORD -Force -AsPlainText
+
+          Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $securePwd | Out-Null
+          Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+            Where-Object { $_.FullName -like "*\x64\*" } |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found!" }
+
+          $destMsix = Join-Path $stageDir $msix.Name
+          Copy-Item -Path $msix.FullName -Destination $destMsix -Force
+
+          & $signtool.FullName sign /fd SHA256 /a /f $pfxPath /p $env:CERT_PASSWORD $destMsix
+          if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+
+          Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+
+          $depsSrc = Join-Path $pkgDir.FullName "Dependencies/x64"
+          if (Test-Path $depsSrc) {
+            $depsDst = Join-Path $stageDir "Dependencies/x64"
+            New-Item -ItemType Directory -Path $depsDst -Force | Out-Null
+            Copy-Item -Path "$depsSrc/*" -Destination $depsDst -Recurse -Force
+          }
+
+          Write-Host "Staged contents:"
+          Get-ChildItem -Path $stageDir -Recurse | Select-Object FullName, Length
+
+      - name: Build Windows EXE Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) {
+              $isccPath = $candidate
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+
+          & $isccPath "/DMyAppVersion=${{ steps.meta.outputs.release_date }}" "installer/SGSSMediaPlayer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+          New-Item -ItemType Directory -Path "release-artifacts" -Force | Out-Null
+          $exeName = "SGSS-Media-Player-${{ steps.meta.outputs.tag_name }}.exe"
+          Copy-Item "installer/output/SGSS-Media-Player-Setup.exe" "release-artifacts/$exeName" -Force
+          Write-Host "Created installer: release-artifacts/$exeName"
+          Get-Item "release-artifacts/$exeName" | Select-Object Name, Length
+
+      - name: Create GitHub Release with EXE
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_title }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.exe
