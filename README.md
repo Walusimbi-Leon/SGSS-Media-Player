@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://donate-to-sgss.pages.dev/"><strong>Donate / Support Development</strong></a> &bull;
   <a href="https://discord.gg/sRdgEJmDwp"><strong>Join Discord</strong></a> &bull;
-  <a href="https://github.com/English-Hub1/SGSS-Media-Player/releases"><strong>Download EXE Installer</strong></a>
+  <a href="https://github.com/Walusimbi-Leon/SGSS-Media-Player/releases"><strong>Download EXE Installer</strong></a>
 </p>
 
 ## Features
@@ -24,7 +24,7 @@
 
 ## Installation
 
-1. Download the latest `SGSS-Media-Player-Version-*.exe` from the [Releases](https://github.com/English-Hub1/SGSS-Media-Player/releases) page.
+1. Download the latest `SGSS-Media-Player-Version-*.exe` from the [Releases](https://github.com/Walusimbi-Leon/SGSS-Media-Player/releases) page.
 2. Run the installer (administrator privileges are required to trust the self-signed package certificate and register the Windows app package).
 3. Launch **SGSS Media Player** from the Start Menu.
 
